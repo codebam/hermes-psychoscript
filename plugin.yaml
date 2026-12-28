@@ -1,8 +1,8 @@
 name: psychoscript
-version: "0.2.0"
-description: "Confined, resumable JavaScript bytecode VM (PsychoScript) for Hermes Agent Code Mode — execute JS scripts against registered tools with BM25 search and suspend/resume snapshots."
+version: "0.3.0"
+description: "Confined JavaScript bytecode VM (PsychoScript) for Hermes Agent Code Mode — execute JS scripts with session-scoped nested tool calls, BM25 search over permitted tools, and build-pinned snapshot support for custom embedders (no installed Hermes tool suspends runs)."
 author: codebam
-requires_hermes: ">=0.19"
+requires_hermes: ">=1.1.0"
 provides_tools:
   - psychoscript_execute
   - psychoscript_resume

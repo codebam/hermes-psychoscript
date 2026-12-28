@@ -1,29 +1,57 @@
 """PsychoScript plugin for Hermes Agent.
 
-Exposes three tools backed by a confined, resumable JavaScript bytecode VM:
-- ``psychoscript_execute``: compile & run a JS script against registered Hermes tools
-- ``psychoscript_resume``: resume a suspended PsychoScript snapshot
-- ``psychoscript_search``: field-weighted BM25 search over the Hermes tool catalog
+Exposes three tools backed by a confined JavaScript bytecode VM:
+- ``psychoscript_execute``: compile & run a JS script against session-scoped Hermes tools
+- ``psychoscript_resume``: resume a build-pinned PsychoScript snapshot
+- ``psychoscript_search``: field-weighted BM25 search over the session-scoped tool catalog
+
+Nested tool discovery and calls use Hermes's scoped tool-call path
+(``PluginContext.call_tool`` -> ``tools.calls.call_nested_tool``) so they stay
+within the live call's enabled tools/toolsets/whitelist, caller context,
+approval/veto hooks, middleware and effect fences. If that scoped path is
+unavailable, nested calls and searches decline rather than falling back to the
+global registry.
 
 Inside scripts, ``tools.<name>(...)``, ``tools.<namespace>.<name>(...)``,
 ``tools.shell.exec(...)`` / ``tools.terminal(...)``, ``search(query, limit)``,
-and ``tools.search(query, limit)`` are available, with JSON tool outputs
-automatically parsed into native JS objects/arrays.
+and ``tools.search(query, limit)`` are available for tools in the scoped
+catalog, with JSON tool outputs automatically parsed into native JS
+objects/arrays.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import math
 import shlex
-from typing import Any
+import sys
+from typing import Any, Optional
 
 from .search import ToolSearchIndex
 from .vm import HostFn, Limits, Runtime
 
 logger = logging.getLogger(__name__)
 
-_BLOCKED_SELF_TOOLS = frozenset({"psychoscript_execute", "psychoscript_resume"})
+_BLOCKED_SELF_TOOLS = frozenset({
+    "psychoscript_execute",
+    "psychoscript_resume",
+    "psychoscript_search",
+})
+_MAX_SEARCH_QUERY_CHARS = 512
+_MIN_SEARCH_LIMIT = 1
+_MAX_SEARCH_LIMIT = 50
+_TIMEOUT_MIN_MS = 100
+_TIMEOUT_MAX_MS = 600_000
+_DEFAULT_TIMEOUT_MS = 30_000
+_SCOPED_UNAVAILABLE_MSG = (
+    "Nested tool calls are unavailable: this Hermes build does not provide "
+    "PluginContext.call_tool (requires Hermes >= 1.1.0); refusing global registry fallback"
+)
+
+# Captured PluginContext passed to register(ctx); used for scoped nested calls/discovery.
+_plugin_ctx: Any = None
 
 _SHELL_EXEC_CATALOG_ENTRY: dict[str, Any] = {
     "name": "shell_exec",
@@ -73,57 +101,78 @@ def _definitions_to_catalog(defs: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _list_catalog() -> list[dict[str, Any]]:
+def _scoped_grant() -> tuple[Any, Optional[str]]:
+    """Read the active ``tools.calls._grant`` ContextVar without a static private import."""
+    calls_mod = sys.modules.get("tools.calls")
+    if calls_mod is None:
+        return None, (
+            "Scoped tool discovery is unavailable: tools.calls is not loaded "
+            "(requires Hermes >= 1.1.0)"
+        )
+    grant_var = getattr(calls_mod, "_grant", None)
+    if grant_var is None or not hasattr(grant_var, "get"):
+        return None, "Scoped tool discovery is unavailable: active call grant is not exposed"
+    try:
+        grant = grant_var.get()
+    except Exception as exc:
+        return None, f"Scoped tool discovery is unavailable: {exc}"
+    if grant is None:
+        return None, "Scoped tool discovery is unavailable: no active tool call grant"
+    if not callable(getattr(grant, "permits", None)):
+        return None, "Scoped tool discovery is unavailable: active grant does not implement permits()"
+    return grant, None
+
+
+def _catalog_with_error(ctx: Any = None) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """Return (catalog, error) filtered to tools permitted by the live call grant."""
+    if ctx is None:
+        ctx = _plugin_ctx
+    if ctx is None or not callable(getattr(ctx, "call_tool", None)):
+        return [], _SCOPED_UNAVAILABLE_MSG
+    grant, grant_error = _scoped_grant()
+    if grant_error is not None:
+        return [], grant_error
     reg = _get_registry()
-    if reg is None:
-        return []
+    if (reg is None or not hasattr(reg, "get_definitions")
+            or not hasattr(reg, "get_all_tool_names")):
+        return [], "Scoped tool discovery is unavailable: Hermes tool registry is unavailable"
+    try:
+        candidates = list(reg.get_all_tool_names())
+    except Exception as exc:
+        return [], f"Scoped tool discovery is unavailable: could not enumerate tools ({exc})"
+
     out: list[dict[str, Any]] = []
-
-    # Current Hermes ToolRegistry requires tool_names: set[str] for get_definitions().
-    if hasattr(reg, "get_definitions") and hasattr(reg, "get_all_tool_names"):
+    seen: set[str] = set()
+    for name in candidates:
+        if (not isinstance(name, str) or not name
+                or name in _BLOCKED_SELF_TOOLS or name in seen):
+            continue
         try:
-            all_names = set(reg.get_all_tool_names())
-            if all_names:
-                out = _definitions_to_catalog(reg.get_definitions(all_names, quiet=True))
-        except Exception as exc:
-            logger.debug("registry.get_definitions(all_names) failed: %s", exc)
-
-    if not out and hasattr(reg, "_snapshot_entries"):
+            if not bool(grant.permits(name)):
+                continue
+        except Exception:
+            continue
         try:
-            for entry in reg._snapshot_entries():
-                schema = getattr(entry, "schema", None) or {}
-                fn = schema.get("function", schema) if isinstance(schema, dict) else {}
-                out.append({
-                    "name": entry.name,
-                    "description": (fn.get("description", "") if isinstance(fn, dict) else "")
-                    or getattr(entry, "description", ""),
-                    "parameters": fn.get("parameters", {}) if isinstance(fn, dict) else {},
-                })
-        except Exception as exc:
-            logger.debug("registry._snapshot_entries failed: %s", exc)
+            defs = reg.get_definitions({name}, quiet=True)
+        except Exception:
+            continue
+        if not defs:
+            continue
+        for entry in _definitions_to_catalog(defs):
+            ename = entry["name"]
+            if ename in seen or ename in _BLOCKED_SELF_TOOLS:
+                continue
+            seen.add(ename)
+            out.append(entry)
 
-    if not out and hasattr(reg, "get_definitions"):
-        try:
-            out = _definitions_to_catalog(reg.get_definitions())
-        except Exception as exc:
-            logger.debug("registry.get_definitions() failed: %s", exc)
-
-    if not out:
-        tools_map = getattr(reg, "_tools", None) or getattr(reg, "tools", None)
-        if isinstance(tools_map, dict):
-            for name, entry in tools_map.items():
-                schema = getattr(entry, "schema", None) or (entry.get("schema") if isinstance(entry, dict) else {}) or {}
-                fn = schema.get("function", schema) if isinstance(schema, dict) else {}
-                out.append({
-                    "name": name,
-                    "description": fn.get("description", "") if isinstance(fn, dict) else "",
-                    "parameters": fn.get("parameters", {}) if isinstance(fn, dict) else {},
-                })
-
-    names = {item["name"] for item in out}
-    if "terminal" in names and "shell_exec" not in names:
+    if "terminal" in seen and "shell_exec" not in seen:
         out.append(_SHELL_EXEC_CATALOG_ENTRY)
-    return out
+    return out, None
+
+
+def _list_catalog(ctx: Any = None) -> list[dict[str, Any]]:
+    catalog, _error = _catalog_with_error(ctx)
+    return catalog
 
 
 def _normalize_shell_exec_args(args: dict[str, Any]) -> dict[str, Any]:
@@ -145,9 +194,17 @@ def _normalize_shell_exec_args(args: dict[str, Any]) -> dict[str, Any]:
         mapped["workdir"] = str(workdir)
 
     if args.get("timeout") is not None:
-        mapped["timeout"] = int(args["timeout"])
+        timeout = args["timeout"]
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be a positive number of seconds")
+        mapped["timeout"] = max(1, int(math.ceil(timeout)))
     elif args.get("timeout_ms") is not None:
-        mapped["timeout"] = max(1, (int(args["timeout_ms"]) + 999) // 1000)
+        timeout_ms = args["timeout_ms"]
+        if (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, (int, float))
+                or not math.isfinite(timeout_ms) or timeout_ms < 0):
+            raise ValueError("timeout_ms must be a non-negative number of milliseconds")
+        mapped["timeout"] = max(1, int(math.ceil(timeout_ms / 1000.0)))
 
     for key in ("background", "pty", "notify", "heartbeat", "persist_on_release"):
         if key in args and args[key] is not None:
@@ -158,31 +215,24 @@ def _normalize_shell_exec_args(args: dict[str, Any]) -> dict[str, Any]:
 def _call_hermes_tool(
     tool_name: str,
     args: dict[str, Any],
-    ctx_kwargs: dict[str, Any] | None = None,
+    ctx: Any = None,
 ) -> Any:
     if tool_name in _BLOCKED_SELF_TOOLS:
         raise RuntimeError(f"Recursive call to {tool_name} is not allowed inside PsychoScript")
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise RuntimeError("Tool name must be a non-empty string")
     effective_name = tool_name
-    effective_args = dict(args or {})
+    effective_args = dict(args or {}) if isinstance(args, dict) else {}
     if tool_name in {"shell_exec", "shell.exec"}:
         effective_name = "terminal"
         effective_args = _normalize_shell_exec_args(effective_args)
 
-    reg = _get_registry()
-    if reg is None:
-        raise RuntimeError("Hermes tool registry is unavailable")
-    if hasattr(reg, "dispatch"):
-        if ctx_kwargs:
-            try:
-                raw = reg.dispatch(effective_name, effective_args, **ctx_kwargs)
-            except TypeError:
-                raw = reg.dispatch(effective_name, effective_args)
-        else:
-            raw = reg.dispatch(effective_name, effective_args)
-    elif hasattr(reg, "call"):
-        raw = reg.call(effective_name, effective_args)
-    else:
-        raise RuntimeError("Hermes tool registry has no dispatch/call method")
+    if ctx is None:
+        ctx = _plugin_ctx
+    call_tool = getattr(ctx, "call_tool", None)
+    if not callable(call_tool):
+        raise RuntimeError(_SCOPED_UNAVAILABLE_MSG)
+    raw = call_tool(effective_name, effective_args)
     if isinstance(raw, str):
         s = raw.strip()
         if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
@@ -193,23 +243,46 @@ def _call_hermes_tool(
     return raw
 
 
+def _clamp_query(query: Any) -> str:
+    text = query if isinstance(query, str) else str(query)
+    return text[:_MAX_SEARCH_QUERY_CHARS]
+
+
+def _clamp_limit(value: Any, default: int = 10) -> int:
+    if value is None:
+        limit = default
+    elif isinstance(value, bool) or not isinstance(value, int):
+        if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+            limit = int(value)
+        else:
+            raise ValueError("limit must be an integer")
+    else:
+        limit = value
+    if limit < 0:
+        raise ValueError("limit must be non-negative")
+    return max(_MIN_SEARCH_LIMIT, min(limit, _MAX_SEARCH_LIMIT))
+
+
 def _build_runtime(
-    timeout_ms: int = 30_000,
+    timeout_ms: int = _DEFAULT_TIMEOUT_MS,
     max_output_bytes: int = 256_000,
-    ctx_kwargs: dict[str, Any] | None = None,
+    ctx: Any = None,
 ) -> Runtime:
-    catalog = _list_catalog()
+    if ctx is None:
+        ctx = _plugin_ctx
+    catalog, catalog_error = _catalog_with_error(ctx)
     index = ToolSearchIndex(catalog)
-    forwarded = dict(ctx_kwargs or {})
 
     def _search(query: str, limit: int = 10) -> list[dict[str, Any]]:
-        return index.search(str(query), limit=int(limit))
+        if catalog_error is not None:
+            raise RuntimeError(catalog_error)
+        return index.search(_clamp_query(query), limit=_clamp_limit(limit))
 
     tools_ns: dict[str, Any] = {
         "search": HostFn(fn=_search, name="tools.search", idempotent=True),
         "call": HostFn(
             fn=lambda name, args=None: _call_hermes_tool(
-                str(name), args if isinstance(args, dict) else {}, forwarded
+                str(name), args if isinstance(args, dict) else {}, ctx
             ),
             name="tools.call",
         ),
@@ -222,7 +295,7 @@ def _build_runtime(
 
         def _make_wrapper(bound_name: str):
             def _wrapper(args: Any = None) -> Any:
-                return _call_hermes_tool(bound_name, args if isinstance(args, dict) else {}, forwarded)
+                return _call_hermes_tool(bound_name, args if isinstance(args, dict) else {}, ctx)
             return HostFn(fn=_wrapper, name=f"tools.{bound_name}")
 
         wrapper = _make_wrapper(tname)
@@ -248,56 +321,153 @@ def _build_runtime(
             "search": HostFn(fn=_search, name="search", idempotent=True),
             "tools": tools_ns,
         },
-        limits=Limits(timeout_ms=max(100, min(timeout_ms, 600_000)), max_output_bytes=max_output_bytes),
+        limits=Limits(
+            timeout_ms=max(_TIMEOUT_MIN_MS, min(int(timeout_ms), _TIMEOUT_MAX_MS)),
+            max_output_bytes=max_output_bytes,
+        ),
     )
 
 
-def _handle_execute(args: dict[str, Any], **kwargs: Any) -> str:
-    code = str(args.get("code") or "")
-    if not code.strip():
-        return json.dumps({"ok": False, "error": {"kind": "ValueError", "message": "code is required"}})
-    timeout_ms = int(args.get("timeout_ms") or 30_000)
-    runtime = _build_runtime(timeout_ms=timeout_ms, ctx_kwargs=kwargs)
+def _structured_error(kind: str, message: str) -> dict[str, Any]:
+    return {"ok": False, "error": {"kind": kind, "message": message}}
+
+
+def _json_result(payload: Any) -> str:
     try:
-        result = runtime.execute(code)
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     except Exception as exc:
-        result = {"ok": False, "error": {"kind": type(exc).__name__, "message": str(exc)}}
-    return json.dumps(result)
+        msg = f"Failed to serialize result: {exc}"
+        try:
+            return json.dumps(
+                _structured_error("SerializationError", msg),
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        except Exception:
+            return '{"ok":false,"error":{"kind":"SerializationError","message":"Failed to serialize result"}}'
+
+
+def _validate_timeout_ms(value: Any) -> int:
+    if value is None:
+        return _DEFAULT_TIMEOUT_MS
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("timeout_ms must be an integer")
+    if value < 0:
+        raise ValueError("timeout_ms must be non-negative")
+    return max(_TIMEOUT_MIN_MS, min(value, _TIMEOUT_MAX_MS))
+
+
+def _handle_execute(args: dict[str, Any], **kwargs: Any) -> str:
+    try:
+        if not isinstance(args, dict):
+            return _json_result(_structured_error("ValueError", "arguments must be an object"))
+        code = args.get("code")
+        if not isinstance(code, str) or not code.strip():
+            return _json_result(_structured_error("ValueError", "code must be a non-empty string"))
+        max_source = Limits().max_source_bytes
+        try:
+            code_bytes = len(code.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            return _json_result(_structured_error("ValueError", f"code is not valid UTF-8: {exc}"))
+        if code_bytes > max_source:
+            return _json_result(_structured_error(
+                "RangeError", f"code exceeds max_source_bytes ({max_source})"
+            ))
+        try:
+            timeout_ms = _validate_timeout_ms(args.get("timeout_ms"))
+        except ValueError as exc:
+            return _json_result(_structured_error("ValueError", str(exc)))
+        runtime = _build_runtime(timeout_ms=timeout_ms)
+        try:
+            result = runtime.execute(code)
+        except Exception as exc:
+            result = _structured_error(type(exc).__name__, str(exc))
+        return _json_result(result)
+    except Exception as exc:
+        return _json_result(_structured_error(type(exc).__name__, str(exc)))
 
 
 def _handle_resume(args: dict[str, Any], **kwargs: Any) -> str:
-    snapshot = str(args.get("snapshot") or "").strip()
-    if not snapshot:
-        return json.dumps({"ok": False, "error": {"kind": "ValueError", "message": "snapshot is required"}})
-    timeout_ms = int(args.get("timeout_ms") or 30_000)
-    runtime = _build_runtime(timeout_ms=timeout_ms, ctx_kwargs=kwargs)
     try:
-        result = runtime.resume(snapshot).run()
+        if not isinstance(args, dict):
+            return _json_result(_structured_error("ValueError", "arguments must be an object"))
+        snapshot = args.get("snapshot")
+        if not isinstance(snapshot, str) or not snapshot.strip():
+            return _json_result(_structured_error("ValueError", "snapshot must be a non-empty base64 string"))
+        try:
+            timeout_ms = _validate_timeout_ms(args.get("timeout_ms"))
+        except ValueError as exc:
+            return _json_result(_structured_error("ValueError", str(exc)))
+        max_snapshot = Limits().max_snapshot_bytes
+        max_b64_len = 4 * ((max_snapshot + 2) // 3)
+        text = snapshot.strip()
+        if len(text) > max_b64_len:
+            return _json_result(_structured_error(
+                "SnapshotError",
+                f"snapshot exceeds maximum encoded size for max_snapshot_bytes ({max_snapshot})",
+            ))
+        try:
+            raw = base64.b64decode(text.encode("ascii"), validate=True)
+        except Exception as exc:
+            return _json_result(_structured_error("SnapshotError", f"Invalid base64 snapshot: {exc}"))
+        runtime = _build_runtime(timeout_ms=timeout_ms)
+        try:
+            result = runtime.resume(raw).run()
+        except Exception as exc:
+            result = _structured_error(type(exc).__name__, str(exc))
+        return _json_result(result)
     except Exception as exc:
-        result = {"ok": False, "error": {"kind": type(exc).__name__, "message": str(exc)}}
-    return json.dumps(result)
+        return _json_result(_structured_error(type(exc).__name__, str(exc)))
 
 
 def _handle_search(args: dict[str, Any], **_kwargs: Any) -> str:
-    query = str(args.get("query") or "")
-    limit = int(args.get("limit") or 10)
-    index = ToolSearchIndex(_list_catalog())
-    return json.dumps({"query": query, "results": index.search(query, limit=limit)})
+    try:
+        if not isinstance(args, dict):
+            return _json_result(_structured_error("ValueError", "arguments must be an object"))
+        query = args.get("query")
+        if not isinstance(query, str) or not query.strip():
+            return _json_result(_structured_error("ValueError", "query must be a non-empty string"))
+        query = _clamp_query(query)
+        try:
+            limit = _clamp_limit(args.get("limit"), default=10)
+        except ValueError as exc:
+            return _json_result(_structured_error("ValueError", str(exc)))
+        catalog, catalog_error = _catalog_with_error(_plugin_ctx)
+        if catalog_error is not None:
+            return _json_result({
+                "ok": False,
+                "query": query,
+                "results": [],
+                "error": {"kind": "RuntimeError", "message": catalog_error},
+            })
+        index = ToolSearchIndex(catalog)
+        return _json_result({"query": query, "results": index.search(query, limit=limit)})
+    except Exception as exc:
+        return _json_result(_structured_error(type(exc).__name__, str(exc)))
 
 
 def register(ctx: Any) -> None:
     """Register PsychoScript tools with Hermes Agent."""
+    global _plugin_ctx
+    _plugin_ctx = ctx
     ctx.register_tool(
         name="psychoscript_execute",
         toolset="psychoscript",
         schema={
             "name": "psychoscript_execute",
             "description": (
-                "Execute a strict-mode JavaScript program inside a confined, resumable PsychoScript "
-                "bytecode VM. Run shell commands via tools.terminal({ command, workdir }) or "
-                "tools.shell.exec({ command, cwd, timeout_ms }), call registered Hermes tools via "
-                "tools.<name>({...}) or tools.<namespace>.<name>({...}), and discover tools lazily "
-                "with search(query)."
+                "Execute a strict-mode JavaScript program inside a confined PsychoScript bytecode "
+                "VM (no installed Hermes tool or this plugin raises SuspendSignal, so this tool "
+                "runs to completion, error, timeout, or a limit and never suspends). Nested tool "
+                "calls and discovery stay within the current session's enabled tools, caller "
+                "context, and approval/veto checks (requires Hermes >= 1.1.0; nested calls decline "
+                "when the scoped path is unavailable). Run shell commands via "
+                "tools.terminal({ command, workdir }) or tools.shell.exec({ command, cwd, timeout_ms }), "
+                "call permitted session tools via tools.<name>({...}) or "
+                "tools.<namespace>.<name>({...}), and discover permitted tools lazily with "
+                "search(query). Execution is bounded by timeout, step, frame, host-call, and "
+                "output-size limits."
             ),
             "parameters": {
                 "type": "object",
@@ -308,7 +478,7 @@ def register(ctx: Any) -> None:
                     },
                     "timeout_ms": {
                         "type": "integer",
-                        "description": "Execution timeout in milliseconds (default 30000, max 600000).",
+                        "description": "Execution timeout in milliseconds (default 30000, clamped 100..600000).",
                         "default": 30000,
                     },
                 },
@@ -322,17 +492,26 @@ def register(ctx: Any) -> None:
         toolset="psychoscript",
         schema={
             "name": "psychoscript_resume",
-            "description": "Resume a suspended PsychoScript execution from its base64 snapshot.",
+            "description": (
+                "Resume a build-pinned PsychoScript snapshot produced by a compatible PsychoScript "
+                "VM build/host path. Snapshots are validation- and size-bounded and rejected on "
+                "format/build mismatch. No tool installed by Hermes or exposed by this plugin "
+                "raises SuspendSignal, so psychoscript_execute never suspends or produces "
+                "snapshots; only custom embedders/host functions can suspend a run."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "snapshot": {
                         "type": "string",
-                        "description": "Base64-encoded build-pinned snapshot returned by a suspended run.",
+                        "description": (
+                            "Base64-encoded snapshot from a compatible PsychoScript build/host path "
+                            "(not produced by any tool installed by Hermes or this plugin)."
+                        ),
                     },
                     "timeout_ms": {
                         "type": "integer",
-                        "description": "Execution timeout in milliseconds (default 30000, max 600000).",
+                        "description": "Execution timeout in milliseconds (default 30000, clamped 100..600000).",
                         "default": 30000,
                     },
                 },
@@ -346,12 +525,16 @@ def register(ctx: Any) -> None:
         toolset="psychoscript",
         schema={
             "name": "psychoscript_search",
-            "description": "Field-weighted BM25 search over the Hermes tool catalog for Code Mode discovery.",
+            "description": (
+                "Field-weighted BM25 search over Hermes tools enabled for the current session "
+                "(scoped by the active tool-call grant). Declines when scoped tool discovery is "
+                "unavailable."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Search query (verbs, tool names, domains)."},
-                    "limit": {"type": "integer", "description": "Maximum results to return.", "default": 10},
+                    "query": {"type": "string", "description": "Search query (verbs, tool names, domains; max 512 chars)."},
+                    "limit": {"type": "integer", "description": "Maximum results to return (1..50).", "default": 10},
                 },
                 "required": ["query"],
             },
