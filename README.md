@@ -17,6 +17,7 @@ Pure Python, zero external dependencies. Requires Hermes `>=1.1.0` for scoped ne
 - Bounded execution and output: timeouts, `max_steps`, `max_frames` (clean `RangeError` on recursion depth instead of Python `RecursionError`), `max_envs`, `max_iterators`, `max_host_calls`, `max_source_bytes`, string/collection/value caps, bounded string/array/object growth (`repeat`, `concat`, `push`, `spread`, `ADD`, safe `POW`), console log count/message/total-byte caps with explicit truncation markers, `max_snapshot_bytes`, `max_metadata_bytes`, and `max_output_bytes` bounding for success/error/suspend results with trimmed logs.
 - Auto-parses JSON string tool outputs into native objects/arrays inside scripts.
 - Scoped field-weighted BM25 tool search (name > namespace > description > params).
+- Static display previews (`tool_display.py`): extracts shell commands (and, when none, other tool calls) from a program so Hermes tool rows read e.g. `nix flake prefetch ...` instead of `Psychoscript Execute`. Pure text analysis; it never executes the program.
 
 ## Disclosure
 
